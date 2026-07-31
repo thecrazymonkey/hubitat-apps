@@ -95,9 +95,8 @@ def configure() {
 def initialize() {
     logDebug "initialize()"
 
-    atomicState.msgId       = 1
-    atomicState.pendingCmds = [:]
-    state.retrying          = false
+    atomicState.rpc      = [nextId: 1, cmds: [:]]
+    atomicState.retrying = false
 
     unschedule()
 
@@ -136,6 +135,8 @@ def connectTelnet() {
 def telnetStatus(String status) {
     log.warn "${device.displayName}: telnetStatus — ${status}"
     sendEvent(name: "connection", value: "disconnected")
+    // a lost connection can strand an in-flight set_scene retry — clear the flag
+    if (atomicState.retrying) atomicState.retrying = false
     try { telnetClose() } catch (e) { /* ignore */ }
     scheduleReconnect()
 }
@@ -150,15 +151,16 @@ def scheduleReconnect() {
 // ---------------------------------------------------------------------------
 
 // Note: atomicState read-modify-write is not truly atomic (TOCTOU race).
-// Concurrent threads may read the same msgId or overwrite each other's
-// pendingCmds entries. This is an accepted Hubitat platform limitation.
+// Concurrent threads may read the same nextId or overwrite each other's
+// cmds entries. This is an accepted Hubitat platform limitation.
 private void sendJsonRpc(String method, List params, Map pendingMeta) {
-    Integer id = atomicState.msgId ?: 1
-    atomicState.msgId = id + 1
-
-    Map pending = atomicState.pendingCmds ?: [:]
+    Map rpc = atomicState.rpc ?: [nextId: 1, cmds: [:]]
+    Integer id = (rpc.nextId ?: 1) as Integer
+    rpc.nextId = id + 1
+    Map pending = (rpc.cmds ?: [:]) as Map
     pending[id.toString()] = pendingMeta + [ts: now()]
-    atomicState.pendingCmds = pending
+    rpc.cmds = pending
+    atomicState.rpc = rpc
 
     Map msg = [id: id, method: method, params: params]
     String json = JsonOutput.toJson(msg)
@@ -214,18 +216,20 @@ def handleErrorResponse(Map data) {
     }
 
     String idStr = data.id.toString()
-    Map pending = atomicState.pendingCmds ?: [:]
+    Map rpc = atomicState.rpc ?: [nextId: 1, cmds: [:]]
+    Map pending = (rpc.cmds ?: [:]) as Map
     Map cmd = pending[idStr]
     String method = cmd?.method ?: "unknown"
 
-    if (cmd) pending.remove(idStr)
+    pending.remove(idStr)
     purgeStalePendingCmds(pending)
-    atomicState.pendingCmds = pending
+    rpc.cmds = pending
+    atomicState.rpc = rpc
 
     // Error -5000 means the bulb is off — use set_scene to atomically power
     // on and apply the setting in one command (no timing race).
-    if (code == -5000 && cmd?.params && !state.retrying) {
-        state.retrying = true
+    if (code == -5000 && cmd?.params && !atomicState.retrying) {
+        atomicState.retrying = true
         List origParams = cmd.params as List
         List sceneParams = buildSceneParams(method, origParams)
         if (sceneParams) {
@@ -234,14 +238,14 @@ def handleErrorResponse(Map data) {
             sendEvent(name: "switch", value: "on")
         } else {
             log.warn "${device.displayName}: '${method}' failed (bulb off) — cannot build set_scene, giving up"
-            state.retrying = false
+            atomicState.retrying = false
         }
         return
     }
 
-    if (state.retrying) {
+    if (atomicState.retrying) {
         log.warn "${device.displayName}: set_scene retry of '${method}' also failed — error ${code}: ${message}"
-        state.retrying = false
+        atomicState.retrying = false
         return
     }
 
@@ -249,18 +253,15 @@ def handleErrorResponse(Map data) {
 }
 
 private List buildSceneParams(String method, List origParams) {
+    Integer level = (device.currentValue("level") ?: 100) as Integer
     switch (method) {
         case "set_ct_abx":
             // set_scene "ct" <ct_value> <brightness>
-            Integer ct     = origParams[0] as Integer
-            Integer bright = (device.currentValue("level") ?: 100) as Integer
-            return ["ct", ct, bright]
+            return ["ct", origParams[0] as Integer, level]
 
         case "set_hsv":
-            // set_scene "hsv" <hue> <saturation>
-            Integer hue = origParams[0] as Integer
-            Integer sat = origParams[1] as Integer
-            return ["hsv", hue, sat]
+            // set_scene "hsv" <hue> <sat> <brightness>
+            return ["hsv", origParams[0] as Integer, origParams[1] as Integer, level]
 
         case "set_bright":
             Integer b = origParams[0] as Integer
@@ -268,7 +269,7 @@ private List buildSceneParams(String method, List origParams) {
             if (mode == "HSV") {
                 Integer hue = hubToYeelightHue((device.currentValue("hue") ?: 0) as Integer)
                 Integer sat = (device.currentValue("saturation") ?: 100) as Integer
-                return ["hsv", hue, sat]
+                return ["hsv", hue, sat, b]
             } else {
                 Integer ct = clamp((device.currentValue("colorTemperature") ?: 4000) as Integer, CT_MIN, CT_MAX)
                 return ["ct", ct, b]
@@ -284,16 +285,18 @@ def handleCommandResponse(Map data) {
     if (!idStr) return
 
     // Successful response clears retry state
-    if (state.retrying) {
-        state.retrying = false
+    if (atomicState.retrying) {
+        atomicState.retrying = false
     }
 
-    Map pending = atomicState.pendingCmds ?: [:]
+    Map rpc = atomicState.rpc ?: [nextId: 1, cmds: [:]]
+    Map pending = (rpc.cmds ?: [:]) as Map
     Map cmd     = pending[idStr]
 
-    if (cmd) pending.remove(idStr)
+    pending.remove(idStr)
     purgeStalePendingCmds(pending)
-    atomicState.pendingCmds = pending
+    rpc.cmds = pending
+    atomicState.rpc = rpc
 
     if (!cmd) return
 
@@ -338,13 +341,12 @@ def updateSwitchState(String power) {
 }
 
 def updateLevel(Integer bright) {
-    if (bright == null) return
     descLog "${device.displayName} level is ${bright}%"
     sendEvent(name: "level", value: bright, unit: "%")
 }
 
 def updateColorTemp(Integer ct) {
-    if (ct == null || ct == 0) return
+    if (ct == 0) return
     Integer kelvin = clamp(ct, CT_MIN, CT_MAX)
     descLog "${device.displayName} color temperature is ${kelvin}K"
     sendEvent(name: "colorTemperature", value: kelvin, unit: "K")
@@ -352,7 +354,7 @@ def updateColorTemp(Integer ct) {
 }
 
 def updateRgb(Long rgb) {
-    if (rgb == null || rgb == 0) return
+    if (rgb == 0) return
     Integer r = ((rgb >> 16) & 0xFF) as Integer
     Integer g = ((rgb >> 8)  & 0xFF) as Integer
     Integer b = (rgb & 0xFF)          as Integer
@@ -365,27 +367,18 @@ def updateRgb(Long rgb) {
 }
 
 def updateHue(Integer hue) {
-    if (hue == null) return
     Integer hubHue = yeelightToHubHue(hue)
     descLog "${device.displayName} hue is ${hubHue}"
     sendEvent(name: "hue", value: hubHue)
 }
 
 def updateSaturation(Integer sat) {
-    if (sat == null) return
     descLog "${device.displayName} saturation is ${sat}"
     sendEvent(name: "saturation", value: sat)
 }
 
 def updateColorMode(Integer mode) {
-    if (mode == null) return
-    String modeStr
-    switch (mode) {
-        case 1:  modeStr = "RGB"; break
-        case 2:  modeStr = "CT";  break
-        case 3:  modeStr = "HSV"; break
-        default: modeStr = "CT";  break
-    }
+    String modeStr = [1: "RGB", 2: "CT", 3: "HSV"].get(mode, "CT")
     descLog "${device.displayName} color mode is ${modeStr}"
     sendEvent(name: "colorMode", value: modeStr)
 }
@@ -495,7 +488,7 @@ def schedulePoll() {
 // Utility helpers
 // ---------------------------------------------------------------------------
 
-// mutates the detached copy only — caller must reassign atomicState.pendingCmds to persist
+// mutates the detached copy only — caller must reassign atomicState.rpc to persist
 private void purgeStalePendingCmds(Map pending) {
     Long cutoff = now() - 30000
     pending.entrySet().removeIf { it.value.ts != null && it.value.ts < cutoff }
@@ -552,7 +545,8 @@ private void setGenericColorNameFromHSV(Integer hue, Integer sat) {
     sendEvent(name: "colorName", value: name)
 }
 
-private void logDebug(String msg) {
+// Object param keeps caller GStrings lazy — interpolation only happens when enabled
+private void logDebug(Object msg) {
     if (logEnable) log.debug "${device.displayName}: ${msg}"
 }
 

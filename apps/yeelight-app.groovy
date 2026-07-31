@@ -256,6 +256,10 @@ def removeDevicePage(Map params) {
 // ---------------------------------------------------------------------------
 
 def ssdpDiscover() {
+    // subscribe only for the discovery window — a standing location subscription
+    // would wake this app for every hub location event
+    unsubscribe()
+    subscribe(location, null, locationEventHandler)
     String msg = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1982\r\nMAN: \"ssdp:discover\"\r\nST: wifi_bulb\r\n\r\n"
     sendHubCommand(new hubitat.device.HubAction(msg, hubitat.device.Protocol.LAN, "239.255.255.250@1982"))
     log.info "Yeelight Manager: sent SSDP M-SEARCH"
@@ -265,6 +269,7 @@ def ssdpDiscover() {
 }
 
 def finishDiscovery() {
+    unsubscribe()
     state.discovering        = false
     state.lastDiscoveryTime  = now()
     log.info "Yeelight Manager: discovery scan complete — found ${state.discoveredDevices?.size() ?: 0} device(s)"
@@ -356,8 +361,8 @@ def updated() {
 
 def initialize() {
     log.info "Yeelight Manager: initialized"
+    // discovery subscribes on demand (ssdpDiscover); drop any legacy standing subscription
     unsubscribe()
-    subscribe(location, null, locationEventHandler)
 }
 
 def uninstalled() {
