@@ -67,11 +67,13 @@ metadata {
     }
 }
 
-@Field static final Integer YEELIGHT_PORT   = 55443
-@Field static final Integer CT_MIN          = 1700
-@Field static final Integer CT_MAX          = 6500
-@Field static final Integer RECONNECT_DELAY = 30
-@Field static final Double  HUE_SCALE       = 3.59
+@Field static final Integer YEELIGHT_PORT      = 55443
+@Field static final Integer CT_MIN             = 1700
+@Field static final Integer CT_MAX             = 6500
+@Field static final Integer RECONNECT_DELAY    = 30
+@Field static final Integer HEALTH_CHECK_SECS  = 60   // how often checkConnectionHealth() runs
+@Field static final Integer MIN_STALE_THRESHOLD = 180 // floor, seconds, even at fast poll intervals
+@Field static final Double  HUE_SCALE          = 3.59
 
 // ---------------------------------------------------------------------------
 // Lifecycle
@@ -95,8 +97,9 @@ def configure() {
 def initialize() {
     logDebug "initialize()"
 
-    atomicState.rpc      = [nextId: 1, cmds: [:]]
-    atomicState.retrying = false
+    atomicState.rpc            = [nextId: 1, cmds: [:]]
+    atomicState.retrying       = false
+    atomicState.lastResponseTs = 0
 
     unschedule()
 
@@ -105,6 +108,7 @@ def initialize() {
 
     connectTelnet()
     schedulePoll()
+    runEvery1Minute("checkConnectionHealth")
 }
 
 // ---------------------------------------------------------------------------
@@ -121,21 +125,28 @@ def connectTelnet() {
         return
     }
     logDebug "connectTelnet() → ${ipAddress}:${YEELIGHT_PORT}"
+    // Yeelight's TCP JSON-RPC listener never sends an unsolicited banner, so
+    // Hubitat's telnetConnect() — which waits to hear from the far end before
+    // it considers the session live — reliably reports "connect timed out"
+    // here even when the underlying TCP connection is fine and commands sent
+    // via sendJsonRpc() still get real replies. Its outcome is informational
+    // only now; `connection` is derived from actual traffic (see parse() /
+    // checkConnectionHealth()), not from this call succeeding or throwing.
     try {
         telnetConnect([termChars: [13, 10]], ipAddress, YEELIGHT_PORT, null, null)
-        sendEvent(name: "connection", value: "connected")
-        runIn(2, "refresh")
     } catch (e) {
-        log.error "${device.displayName}: telnetConnect failed — ${e.message}"
-        sendEvent(name: "connection", value: "disconnected")
-        scheduleReconnect()
+        logDebug "connectTelnet() reported '${e.message}' — ignoring, connection state is response-driven"
     }
+    runIn(2, "refresh")
+    scheduleReconnect()
 }
 
 def telnetStatus(String status) {
     log.warn "${device.displayName}: telnetStatus — ${status}"
-    sendEvent(name: "connection", value: "disconnected")
-    // a lost connection can strand an in-flight set_scene retry — clear the flag
+    // Don't flip `connection` from a teardown callback — see connectTelnet()
+    // for why that signal isn't trustworthy for this device. Just clean up
+    // and try again; checkConnectionHealth() is what actually declares us
+    // disconnected, based on whether replies have stopped arriving.
     if (atomicState.retrying) atomicState.retrying = false
     try { telnetClose() } catch (e) { /* ignore */ }
     scheduleReconnect()
@@ -144,6 +155,22 @@ def telnetStatus(String status) {
 def scheduleReconnect() {
     logDebug "scheduleReconnect() in ${RECONNECT_DELAY}s"
     runIn(RECONNECT_DELAY, "connectTelnet")
+}
+
+// Response-driven connection health. telnetConnect()/telnetStatus() outcomes
+// are not reliable signals for this device (see connectTelnet()), so
+// `connection` is instead based on how long it's been since the bulb last
+// actually replied to something (tracked in parse()).
+def checkConnectionHealth() {
+    Long last = (atomicState.lastResponseTs ?: 0) as Long
+    Integer pollMinutes  = (pollInterval ?: "5") as Integer
+    Integer thresholdSec = Math.max(MIN_STALE_THRESHOLD, pollMinutes * 60 * 3)
+    Boolean stale = (now() - last) > (thresholdSec * 1000L)
+
+    if (stale && device.currentValue("connection") != "disconnected") {
+        logDebug "checkConnectionHealth: no response in >${thresholdSec}s — marking disconnected"
+        sendEvent(name: "connection", value: "disconnected")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -183,7 +210,9 @@ private void sendGetProp(List propNames) {
 def parse(String msg) {
     logDebug "parse ← ${msg}"
 
-    // Mark connected on first received message
+    // Any message the bulb actually sends us is proof of connectivity — this
+    // is the authoritative signal, not telnetConnect()'s own outcome.
+    atomicState.lastResponseTs = now()
     if (device.currentValue("connection") != "connected") {
         sendEvent(name: "connection", value: "connected")
     }
