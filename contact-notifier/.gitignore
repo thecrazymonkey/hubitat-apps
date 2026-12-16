@@ -1,0 +1,5 @@
+.superpowers/
+build/
+.gradle/
+docs/superpowers/plans/
+.vscode
