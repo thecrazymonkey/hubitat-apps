@@ -1,0 +1,32 @@
+name: Submit Gradle dependencies
+
+# GitHub can't read build.gradle itself, so Dependabot alerts need this list.
+on:
+  push:
+    paths:
+      - contact-notifier/*.gradle
+      - .github/workflows/dependency-submission.yml
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # required by the Dependency Submission API
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/dependency-submission@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-version: 9.9.4
+          build-root-directory: contact-notifier
+          dependency-graph: generate-and-submit
+          cache-disabled: true
